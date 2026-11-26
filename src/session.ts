@@ -57,7 +57,16 @@ export type Msg<TState, TAction, TSeat extends string> =
   | { type: 'action'; action: TAction }
   | { type: 'claim'; seat: TSeat }
   | { type: 'release'; seat: TSeat }
-  | { type: 'kicked' };
+  | { type: 'kicked' }
+  // Heartbeat both ways: an abrupt drop (network cut, sleeping laptop) is otherwise only noticed
+  // after WebRTC's ICE consent timeout. Older peers simply ignore it.
+  | { type: 'ping' };
+
+/** Heartbeat period and the silence after which a connection is considered dropped. */
+export const HEARTBEAT_MS = 2000;
+export const HEARTBEAT_TIMEOUT_MS = 9000;
+/** A join attempt that has not reached the host within this time fails (so callers can retry). */
+export const JOIN_TIMEOUT_MS = 12000;
 
 export interface SessionCallbacks<TState, TAction, TSeat extends string> {
   /** Host: a client (or the host UI) submitted an action. Apply + rebroadcast. */
@@ -130,6 +139,8 @@ export function useGameSession<TState, TAction, TSeat extends string>(
   const personaToConnRef = useRef<Map<string, string>>(new Map());  // persistent id → network peer-id
   const connToPersonaRef = useRef<Map<string, string>>(new Map());  // network peer-id → persistent id
   const hostConnRef = useRef<DataConnection | null>(null);          // client: conn to host
+  const lastSeenRef = useRef<Map<string, number>>(new Map());       // host: network peer-id → last message time
+  const hostSeenRef = useRef(0);                                     // client: last message from the host
   const cbsRef = useRef(cbs);
   cbsRef.current = cbs;
 
@@ -155,9 +166,12 @@ export function useGameSession<TState, TAction, TSeat extends string>(
       peer.on('connection', (conn) => {
         conn.on('open', () => {
           connsRef.current.set(conn.peer, conn);
+          lastSeenRef.current.set(conn.peer, Date.now());
         });
         conn.on('data', (raw) => {
           const msg = raw as M;
+          lastSeenRef.current.set(conn.peer, Date.now());
+          if (msg.type === 'ping') return;
           if (msg.type === 'hello') {
             personaToConnRef.current.set(msg.playerId, conn.peer);
             connToPersonaRef.current.set(conn.peer, msg.playerId);
@@ -173,14 +187,16 @@ export function useGameSession<TState, TAction, TSeat extends string>(
           }
         });
         conn.on('close', () => {
+          if (!connsRef.current.has(conn.peer) && !connToPersonaRef.current.has(conn.peer)) return; // already handled
           connsRef.current.delete(conn.peer);
+          lastSeenRef.current.delete(conn.peer);
           const pid = connToPersonaRef.current.get(conn.peer);
           connToPersonaRef.current.delete(conn.peer);
-          if (pid) {
-            // Only clear the persona→conn pointer if it still points at THIS
-            // (now-closed) connection — a fast reconnect may already have
-            // registered a newer one via a fresh 'hello'.
-            if (personaToConnRef.current.get(pid) === conn.peer) personaToConnRef.current.delete(pid);
+          // Only if the persona's current connection is THIS (now-closed) one: a fast reconnect
+          // may already have registered a newer one via a fresh 'hello', and the old connection's
+          // late close must not mark the player as gone.
+          if (pid && personaToConnRef.current.get(pid) === conn.peer) {
+            personaToConnRef.current.delete(pid);
             setPeers((p) => p.filter((x) => x.playerId !== pid));
             cbsRef.current.onLeave?.(pid);
           }
@@ -200,28 +216,45 @@ export function useGameSession<TState, TAction, TSeat extends string>(
   const join = useCallback(async (code: string, name: string): Promise<void> => {
     const myId = getLocalPlayerId(opts.identityNamespace);
     setPlayerId(myId); // stable identity, known immediately — no round trip needed
+    // Joining again (a reconnect) replaces the previous peer; the role is kept meanwhile.
+    hostConnRef.current = null;
+    peerRef.current?.destroy();
     const peer = new Peer(undefined as unknown as string, peerOptions(opts));
     peerRef.current = peer;
     return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const fail = (e: unknown) => { if (settled) return; settled = true; clearTimeout(timer); reject(e); };
+      const timer = setTimeout(() => fail(new Error('Could not reach the host (timeout).')), JOIN_TIMEOUT_MS);
       peer.on('open', () => {
         const conn = peer.connect(toPeerId(code), { reliable: true });
         hostConnRef.current = conn;
+        conn.on('error', (e) => fail(e));
         conn.on('open', () => {
+          if (hostConnRef.current !== conn || settled) return;
+          settled = true; clearTimeout(timer);
+          hostSeenRef.current = Date.now();
           setRole('client');
           setGameId(code);
           setConnected(true);
+          setError(null);
           send(conn, { type: 'hello', name, playerId: myId });
           resolve();
         });
         conn.on('data', (raw) => {
           const msg = raw as M;
+          if (hostConnRef.current === conn) hostSeenRef.current = Date.now();
+          if (msg.type === 'ping') return;
           if (msg.type === 'state') cbsRef.current.onState?.(msg.state);
           else if (msg.type === 'roster') cbsRef.current.onRoster?.(msg.roster);
           else if (msg.type === 'kicked') { cbsRef.current.onKicked?.(); leave(); }
         });
-        conn.on('close', () => { setConnected(false); setError('Disconnected from host.'); });
+        conn.on('close', () => {
+          fail(new Error('Connection to the host closed.'));
+          if (hostConnRef.current !== conn) return; // an older connection, already replaced
+          setConnected(false); setError('Disconnected from host.');
+        });
       });
-      peer.on('error', (e) => { setError(String(e)); reject(e); });
+      peer.on('error', (e) => { setError(String(e)); fail(e); });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -231,8 +264,10 @@ export function useGameSession<TState, TAction, TSeat extends string>(
     connsRef.current.clear();
     personaToConnRef.current.clear();
     connToPersonaRef.current.clear();
-    hostConnRef.current?.close();
+    const hc = hostConnRef.current;
     hostConnRef.current = null;
+    hc?.close();
+    lastSeenRef.current.clear();
     peerRef.current?.destroy();
     peerRef.current = null;
     setRole('off'); setGameId(null); setConnected(false); setPeers([]);
@@ -264,6 +299,31 @@ export function useGameSession<TState, TAction, TSeat extends string>(
     setPeers((p) => p.filter((x) => x.playerId !== pid));
     cbsRef.current.onLeave?.(pid);
   }, []);
+
+  // Heartbeat: ping every HEARTBEAT_MS; a peer silent for HEARTBEAT_TIMEOUT_MS is dropped (host:
+  // its connection is closed → onLeave; client: the host link is marked lost so the app can rejoin).
+  useEffect(() => {
+    if (role === 'off') return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      if (role === 'host') {
+        for (const [peerId, conn] of [...connsRef.current]) {
+          send(conn, { type: 'ping' });
+          if (now - (lastSeenRef.current.get(peerId) ?? now) > HEARTBEAT_TIMEOUT_MS) conn.close();
+        }
+      } else {
+        const conn = hostConnRef.current;
+        if (!conn) return;
+        send(conn, { type: 'ping' });
+        if (now - hostSeenRef.current > HEARTBEAT_TIMEOUT_MS) {
+          hostConnRef.current = null;
+          conn.close();
+          setConnected(false); setError('Disconnected from host.');
+        }
+      }
+    }, HEARTBEAT_MS);
+    return () => clearInterval(id);
+  }, [role]);
 
   useEffect(() => () => { peerRef.current?.destroy(); }, []);
 
