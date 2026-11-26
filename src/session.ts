@@ -97,8 +97,13 @@ export interface Net<TState, TAction, TSeat extends string> {
   connected: boolean;
   error: string | null;
   peers: PeerInfo[];
-  createHost: () => Promise<string>;
-  join: (code: string, name: string) => Promise<void>;
+  /** Host a game. `code` reuses an existing game code (host migration: a client takes over the
+   *  game after the host dropped — the broker's peer id is the lock, so only one peer can win);
+   *  `playerId` overrides the host's player id (default `'host'`). Fails if the id is taken. */
+  createHost: (opt?: { code?: string; playerId?: string }) => Promise<string>;
+  /** Join a game. `playerId` overrides the stable local identity (e.g. a former host coming
+   *  back as a client under the id its seats are registered to). */
+  join: (code: string, name: string, playerId?: string) => Promise<void>;
   leave: () => void;
   /** Client → host: submit an action. On host this is a no-op (host applies directly). */
   sendAction: (action: TAction) => void;
@@ -150,19 +155,35 @@ export function useGameSession<TState, TAction, TSeat extends string>(
     for (const conn of connsRef.current.values()) send(conn, msg);
   }, []);
 
-  const createHost = useCallback(async (): Promise<string> => {
-    const code = newGameCode();
+  const createHost = useCallback(async (opt?: { code?: string; playerId?: string }): Promise<string> => {
+    const code = opt?.code ?? newGameCode();
+    const migrating = !!opt?.code;
     const peer = new Peer(toPeerId(code), peerOptions(opts));
-    peerRef.current = peer;
+    if (!migrating) { peerRef.current?.destroy(); peerRef.current = peer; }
     return new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => fail(new Error('Could not reach the broker (timeout).')), JOIN_TIMEOUT_MS);
+      function fail(e: unknown) {
+        if (settled) return; settled = true; clearTimeout(timer);
+        // A failed takeover leaves the current (client) session untouched.
+        if (migrating) peer.destroy(); else setError(String(e));
+        reject(e);
+      }
       peer.on('open', () => {
+        if (settled) return; settled = true; clearTimeout(timer);
+        if (migrating) {
+          const hc = hostConnRef.current; hostConnRef.current = null; hc?.close();
+          if (peerRef.current !== peer) peerRef.current?.destroy();
+          peerRef.current = peer;
+        }
         setRole('host');
         setGameId(code);
-        setPlayerId('host');
+        setPlayerId(opt?.playerId ?? 'host');
         setConnected(true);
+        setError(null);
         resolve(code);
       });
-      peer.on('error', (e) => { setError(String(e)); reject(e); });
+      peer.on('error', (e) => fail(e));
       peer.on('connection', (conn) => {
         conn.on('open', () => {
           connsRef.current.set(conn.peer, conn);
@@ -213,8 +234,8 @@ export function useGameSession<TState, TAction, TSeat extends string>(
   const peersRef = useRef<PeerInfo[]>([]);
   peersRef.current = peers;
 
-  const join = useCallback(async (code: string, name: string): Promise<void> => {
-    const myId = getLocalPlayerId(opts.identityNamespace);
+  const join = useCallback(async (code: string, name: string, asId?: string): Promise<void> => {
+    const myId = asId ?? getLocalPlayerId(opts.identityNamespace);
     setPlayerId(myId); // stable identity, known immediately — no round trip needed
     // Joining again (a reconnect) replaces the previous peer; the role is kept meanwhile.
     hostConnRef.current = null;
